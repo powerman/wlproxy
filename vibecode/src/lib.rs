@@ -281,7 +281,7 @@ fn handle_client_to_server(
                             }
                         }
                         ObjType::XdgWmBase { ver } => match ver {
-                            0..=6 => {
+                            0..=7 => {
                                 if packet.opcode == 2 {
                                     let obj_id =
                                         proto::read_arg_uint(&mut Cursor::new(&packet.body))
@@ -299,7 +299,7 @@ fn handle_client_to_server(
                             }
                         },
                         ObjType::XdgSurface { ver } => match ver {
-                            0..=6 => {
+                            0..=7 => {
                                 if packet.opcode == 1 {
                                     let obj_id =
                                         proto::read_arg_uint(&mut Cursor::new(&packet.body))
@@ -317,7 +317,7 @@ fn handle_client_to_server(
                             }
                         },
                         ObjType::XdgToplevel { ver } => match ver {
-                            0..=6 => {
+                            0..=7 => {
                                 match packet.opcode {
                                     2 => {
                                         if let Some(title) = &args.title {

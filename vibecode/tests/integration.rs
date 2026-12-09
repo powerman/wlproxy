@@ -136,6 +136,14 @@ fn base_args(dir: &std::path::Path) -> Args {
 
 /// Build the full Wayland object chain through handle_connection.
 fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
+    build_object_chain_with_version(client, compositor, 1);
+}
+
+fn build_object_chain_with_version(
+    client: &mut UnixStream,
+    compositor: &mut UnixStream,
+    version: u32,
+) {
     // 1. Display.get_registry (opcode=1) → Registry at id 2.
     {
         let mut b = vec![];
@@ -156,7 +164,7 @@ fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
         let mut body = vec![];
         proto::write_arg_uint(&mut body, 0).unwrap();
         proto::write_arg_string(&mut body, "xdg_wm_base").unwrap();
-        proto::write_arg_uint(&mut body, 1).unwrap();
+        proto::write_arg_uint(&mut body, version).unwrap();
         send_pkt(
             compositor,
             &Packet {
@@ -173,7 +181,7 @@ fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
         let mut body = vec![];
         proto::write_arg_uint(&mut body, 0).unwrap();
         proto::write_arg_string(&mut body, "xdg_wm_base").unwrap();
-        proto::write_arg_uint(&mut body, 1).unwrap();
+        proto::write_arg_uint(&mut body, version).unwrap();
         proto::write_arg_uint(&mut body, 3).unwrap();
         send_pkt(
             client,
@@ -401,6 +409,15 @@ fn wlproxy_title_replacement() {
 
 #[test]
 fn wlproxy_app_id_prefix() {
+    assert_app_id_prefix(1);
+}
+
+#[test]
+fn wlproxy_app_id_prefix_xdg_shell_v7() {
+    assert_app_id_prefix(7);
+}
+
+fn assert_app_id_prefix(version: u32) {
     let dir = tempfile::tempdir().unwrap();
     let (mut client, downstream) = UnixStream::pair().unwrap();
     let (upstream, mut compositor) = UnixStream::pair().unwrap();
@@ -416,7 +433,7 @@ fn wlproxy_app_id_prefix() {
     };
     handle_connection(downstream, upstream, &args);
 
-    build_object_chain(&mut client, &mut compositor);
+    build_object_chain_with_version(&mut client, &mut compositor, version);
 
     let mut body = vec![];
     proto::write_arg_string(&mut body, "my-app").unwrap();
