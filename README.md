@@ -22,6 +22,8 @@ and write compositor decoration rules that are specific to the container windows
   this can help writing compositor rules targeting programs running on a wlproxy instance.
 - Replace or prefix `title` - this may be helpful if nesting compositors,
   since compositors don't expect their title to be used and don't set useful titles.
+- Optionally proxy connections made through sandbox security-context sockets
+  while preserving their compositor-side security context.
 - Block specific Wayland interfaces by name -
   prevents the client from binding to any of the listed interfaces.
   Blocked global events are silently dropped before reaching the client,
@@ -64,6 +66,8 @@ Options:
   -T, --prefix-title         Prefix the title instead of replacing
   -b, --block <BLOCK>        Wayland interfaces to block (can be specified multiple times)
   -q, --quiet                Suppress warnings about unknown interface names
+      --wrap-security-context  Keep dedicated Wayland security-context connections in the proxy
+      --security-context-runtime-dir <DIR>  Host-only runtime directory for replacement sockets
       --debug                Print debug messages
   -h, --help                 Print help
 ```
@@ -89,6 +93,30 @@ wlproxy /run/user/1000/wayland-filtered --app-id org.example.testid
 ```sh
 wlproxy /run/user/1000/wayland-filtered --app-id pfx- --prefix-app-id
 ```
+
+Flatpak normally registers a separate Wayland listener with the compositor.
+To also prefix windows that connect through that listener, use:
+
+```sh
+wlproxy /run/user/1000/wayland-filtered --app-id pfx- --prefix-app-id --wrap-security-context
+```
+
+This supports dedicated security-context setup connections, such as those used
+by Flatpak. A client that mixes listener setup with other Wayland interfaces
+on the same connection is rejected when it requests a listener. The compositor
+still receives the original sandbox metadata and decides which interfaces are
+available to clients of the wrapped listener.
+The launcher must complete a `wl_display.sync` round trip after committing
+the context, as Flatpak does. The relay starts only after the compositor
+acknowledges that round trip without a protocol error. Restrict access to the
+proxy's downstream setup socket to trusted launchers if untrusted clients
+could otherwise exhaust the shared registration limit.
+
+Replacement sockets live under the proxy user's private `$XDG_RUNTIME_DIR` by
+default. Use `--security-context-runtime-dir` to select another private host
+directory. Do not expose that directory to the sandbox. If a client shares the
+proxy's UID and filesystem view, use a separate UID or a private mount
+namespace; filesystem permissions alone cannot enforce proxy filtering.
 
 ### Block privacy-sensitive interfaces
 

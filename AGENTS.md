@@ -14,6 +14,7 @@ the `wlproxy` crate lives in `vibecode/`.
   the downstream socket, accepting connections.
 - **`vibecode/src/lib.rs`** — public types (enum `ObjType` for tracking Wayland objects).
 - **`vibecode/src/proto.rs`** — reading/writing Wayland messages (8-byte header + body).
+- **`vibecode/src/security_context.rs`** — registration state and wrapped sandbox listeners.
 - **`vibecode/tests/integration.rs`** — integration tests with a compositor emulator.
 - **`vibecode/scripts/update_known_protocols.py`** — regenerates
   `vibecode/known_protocols.txt` from upstream protocol repositories.
@@ -42,7 +43,7 @@ Each connection spawns two threads:
    if the corresponding arguments are set,
    forwards to upstream.
 2. **Server→Client** (upstream → downstream) — reads responses from the compositor,
-   handles `global` events to determine the type_id of the `xdg_wm_base` interface,
+   records advertised globals by registry and confirms security-context registrations,
    forwards to the client.
 
 ### Lifecycle
@@ -65,12 +66,12 @@ Display (id=1) → get_registry (opcode=1) → Registry → bind (opcode=0) →
 
 - `sd_notify::booted()` — checks whether the system is booted with systemd,
   for readiness notification.
-- `Object type_id` for `xdg_wm_base` is determined dynamically from `global`
-  events in the server→client thread.
-- Supports xdg_wm_base protocol versions 0–6.
+- Registry entries retain removed globals so in-flight bind requests can still
+  be validated before the compositor decides whether to accept them.
+- Supports xdg_wm_base protocol versions 0–7.
 - FD forwarding via Unix sockets (required by the Wayland protocol)
-  is done through the `uds` crate (`UnixStreamExt::send_fds`/`recv_fds`),
-  available on stable Rust.
+  uses `rustix` socket message APIs, with truncation checks when receiving and
+  vectored writes when forwarding.
 
 ### Tasks
 

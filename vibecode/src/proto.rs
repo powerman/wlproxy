@@ -11,53 +11,64 @@ pub struct Packet {
     pub body: Vec<u8>,
 }
 
-// header word1 + word2
-const BODY_SIZE_ADJ: u16 = 8;
+const HEADER_SIZE: usize = 8;
 
 pub fn read_packet(serial: &mut impl std::io::Read) -> Result<Option<Packet>, &'static str> {
-    let header_word1 = match read(serial, 4) {
-        Ok(x) => x,
-        Err(e) => match e.kind() {
-            std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionReset => {
-                return Ok(None);
-            }
-            _ => {
-                eprintln!("kind {:?}", e.kind());
-                return Err("header word 1");
-            }
-        },
-    };
-    let header_word2 = read(serial, 4).map_err(|_| "header word 2")?;
-    let message_size =
-        u16::from_ne_bytes(header_word2[2usize..2usize + 2usize].try_into().unwrap());
-    if message_size < BODY_SIZE_ADJ {
+    use std::io::ErrorKind;
+
+    let mut header = [0; HEADER_SIZE];
+    let mut filled = 0;
+    while filled < header.len() {
+        match serial.read(&mut header[filled..]) {
+            Ok(0) if filled < 4 => return Ok(None),
+            Ok(0) => return Err("header word 2"),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if filled < 4 => match error.kind() {
+                ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset => return Ok(None),
+                _ => return Err("header word 1"),
+            },
+            Err(_) => return Err("header word 2"),
+        }
+    }
+    let message_size = usize::from(u16::from_ne_bytes(header[6..8].try_into().unwrap()));
+    if message_size < HEADER_SIZE {
         return Err("message size too small");
     }
-    let body = read(serial, (message_size - BODY_SIZE_ADJ) as usize).map_err(|_| "body")?;
-    let opcode = u16::from_ne_bytes(header_word2[0usize..2usize].try_into().unwrap());
-    let id = u32::from_ne_bytes(header_word1[0usize..4usize].try_into().unwrap());
+    let body = read(serial, message_size - HEADER_SIZE).map_err(|_| "body")?;
+    let opcode = u16::from_ne_bytes(header[4..6].try_into().unwrap());
+    let id = u32::from_ne_bytes(header[..4].try_into().unwrap());
     Ok(Some(Packet { id, opcode, body }))
 }
 
 pub fn write_packet(serial: &mut impl std::io::Write, data: &Packet) -> Result<(), &'static str> {
-    let mut header_word2 = vec![0; 4usize];
-    let message_size = (data.body.len() as u16).wrapping_add(BODY_SIZE_ADJ);
-    header_word2[2usize..2usize + 2usize].copy_from_slice(&message_size.to_le_bytes());
-    header_word2[0usize..2usize].copy_from_slice(&data.opcode.to_le_bytes());
-    let mut header_word1 = vec![0; 4usize];
-    header_word1[0usize..4usize].copy_from_slice(&data.id.to_le_bytes());
-    serial
-        .write_all(&header_word1)
-        .map_err(|_| "header word 1")?;
-    serial
-        .write_all(&header_word2)
-        .map_err(|_| "header word 2")?;
-    serial.write_all(&data.body).map_err(|_| "body")?;
+    use std::io::{ErrorKind, IoSlice};
+
+    let message_size = data
+        .body
+        .len()
+        .checked_add(HEADER_SIZE)
+        .and_then(|size| u16::try_from(size).ok())
+        .ok_or("message size too large")?;
+    let mut header = [0; HEADER_SIZE];
+    header[..4].copy_from_slice(&data.id.to_ne_bytes());
+    header[4..6].copy_from_slice(&data.opcode.to_ne_bytes());
+    header[6..8].copy_from_slice(&message_size.to_ne_bytes());
+    let mut buffers = [IoSlice::new(&header), IoSlice::new(&data.body)];
+    let mut remaining = &mut buffers[..];
+    while !remaining.is_empty() {
+        match serial.write_vectored(remaining) {
+            Ok(0) => return Err("writing packet made no progress"),
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("writing packet"),
+        }
+    }
     Ok(())
 }
 
@@ -77,9 +88,16 @@ pub fn read_arg_string(serial: &mut impl std::io::Read) -> Result<Option<String>
     if null_term_len == 0 {
         return Ok(None);
     }
-    let mut body =
-        read(serial, null_term_len.next_multiple_of(4) as usize).map_err(|_| "string body")?;
-    body.truncate(null_term_len as usize - 1);
+    let padded_len = null_term_len
+        .checked_next_multiple_of(4)
+        .filter(|&len| len <= u16::MAX as u32)
+        .ok_or("string length exceeds Wayland message size")?;
+    let mut body = read(serial, padded_len as usize).map_err(|_| "string body")?;
+    let terminator = null_term_len as usize - 1;
+    if body[terminator] != 0 || body[..terminator].contains(&0) {
+        return Err("invalid Wayland string terminator");
+    }
+    body.truncate(terminator);
     Ok(Some(String::from_utf8(body).map_err(|_| "bad utf-8")?))
 }
 
@@ -107,6 +125,69 @@ mod tests {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::new(self.0, "simulated i/o error"))
         }
+    }
+
+    #[test]
+    fn string_rejects_embedded_or_missing_nul() {
+        for payload in [b"a\0b\0", b"abcd"] {
+            let mut encoded = 4u32.to_ne_bytes().to_vec();
+            encoded.extend_from_slice(payload);
+            assert_eq!(
+                read_arg_string(&mut encoded.as_slice()),
+                Err("invalid Wayland string terminator")
+            );
+        }
+    }
+
+    #[test]
+    fn string_rejects_overflowing_length() {
+        assert_eq!(
+            read_arg_string(&mut u32::MAX.to_ne_bytes().as_slice()),
+            Err("string length exceeds Wayland message size")
+        );
+    }
+
+    #[test]
+    fn packet_write_handles_interruption_and_short_vectors() {
+        use std::io::{self, IoSlice, Write};
+
+        #[derive(Default)]
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            interrupted: bool,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("packet writer should use vectored I/O");
+            }
+
+            fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+                if !std::mem::replace(&mut self.interrupted, true) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let start = self.bytes.len();
+                self.bytes
+                    .extend(buffers.iter().flat_map(|buf| buf.iter().copied()).take(3));
+                Ok(self.bytes.len() - start)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let packet = Packet {
+            id: 17,
+            opcode: 4,
+            body: vec![1, 2, 3, 4],
+        };
+        let mut writer = ShortWriter::default();
+        write_packet(&mut writer, &packet).unwrap();
+        assert_eq!(
+            read_packet(&mut writer.bytes.as_slice()).unwrap(),
+            Some(packet)
+        );
     }
 
     // ---------------------------------------------------------------------------

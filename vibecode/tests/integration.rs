@@ -129,6 +129,8 @@ fn base_args(dir: &std::path::Path) -> Args {
         prefix_title: false,
         block: vec![],
         quiet: true,
+        wrap_security_context: false,
+        security_context_runtime_dir: None,
         debug: false,
         downstream: dir.join("dummy.sock"),
     }
@@ -136,6 +138,14 @@ fn base_args(dir: &std::path::Path) -> Args {
 
 /// Build the full Wayland object chain through handle_connection.
 fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
+    build_object_chain_with_version(client, compositor, 1);
+}
+
+fn build_object_chain_with_version(
+    client: &mut UnixStream,
+    compositor: &mut UnixStream,
+    version: u32,
+) {
     // 1. Display.get_registry (opcode=1) → Registry at id 2.
     {
         let mut b = vec![];
@@ -156,7 +166,7 @@ fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
         let mut body = vec![];
         proto::write_arg_uint(&mut body, 0).unwrap();
         proto::write_arg_string(&mut body, "xdg_wm_base").unwrap();
-        proto::write_arg_uint(&mut body, 1).unwrap();
+        proto::write_arg_uint(&mut body, version).unwrap();
         send_pkt(
             compositor,
             &Packet {
@@ -173,7 +183,7 @@ fn build_object_chain(client: &mut UnixStream, compositor: &mut UnixStream) {
         let mut body = vec![];
         proto::write_arg_uint(&mut body, 0).unwrap();
         proto::write_arg_string(&mut body, "xdg_wm_base").unwrap();
-        proto::write_arg_uint(&mut body, 1).unwrap();
+        proto::write_arg_uint(&mut body, version).unwrap();
         proto::write_arg_uint(&mut body, 3).unwrap();
         send_pkt(
             client,
@@ -401,6 +411,293 @@ fn wlproxy_title_replacement() {
 
 #[test]
 fn wlproxy_app_id_prefix() {
+    assert_app_id_prefix(1);
+}
+
+#[test]
+fn wlproxy_app_id_prefix_xdg_shell_v7() {
+    assert_app_id_prefix(7);
+}
+
+#[test]
+fn wlproxy_validates_binds_after_global_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut client, downstream) = UnixStream::pair().unwrap();
+    let (upstream, mut compositor) = UnixStream::pair().unwrap();
+    for socket in [&client, &compositor] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+    }
+    handle_connection(downstream, upstream, &base_args(dir.path()));
+
+    let registry = Packet {
+        id: 1,
+        opcode: 1,
+        body: 2u32.to_ne_bytes().to_vec(),
+    };
+    send_pkt(&mut client, &registry);
+    assert_eq!(recv_pkt(&mut compositor), registry);
+    let mut body = 5u32.to_ne_bytes().to_vec();
+    proto::write_arg_string(&mut body, "wl_output").unwrap();
+    proto::write_arg_uint(&mut body, 3).unwrap();
+    let global = Packet {
+        id: 2,
+        opcode: 0,
+        body,
+    };
+    let remove = Packet {
+        id: 2,
+        opcode: 1,
+        body: 5u32.to_ne_bytes().to_vec(),
+    };
+    for packet in [global, remove] {
+        send_pkt(&mut compositor, &packet);
+        assert_eq!(recv_pkt(&mut client), packet);
+    }
+
+    let mut body = 5u32.to_ne_bytes().to_vec();
+    proto::write_arg_string(&mut body, "wl_output").unwrap();
+    proto::write_arg_uint(&mut body, 3).unwrap();
+    proto::write_arg_uint(&mut body, 4).unwrap();
+    let bind = Packet {
+        id: 2,
+        opcode: 0,
+        body,
+    };
+    send_pkt(&mut client, &bind);
+    assert_eq!(recv_pkt(&mut compositor), bind);
+}
+
+#[test]
+fn wlproxy_wraps_flatpak_security_context() {
+    check_security_context_registration(true);
+}
+
+#[test]
+fn wlproxy_releases_rejected_security_context() {
+    check_security_context_registration(false);
+}
+
+fn check_security_context_registration(accepted: bool) {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::PermissionsExt, net::UnixListener},
+    };
+    use uds::UnixStreamExt;
+
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let sandbox_path = dir.path().join("sandbox.sock");
+    let sandbox_listener = UnixListener::bind(&sandbox_path).unwrap();
+    let (close, lifetime) = UnixStream::pair().unwrap();
+    let (mut setup, downstream) = UnixStream::pair().unwrap();
+    setup
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (upstream, mut compositor) = UnixStream::pair().unwrap();
+    compositor
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let args = Args {
+        app_id: Some("work.".to_string()),
+        prefix_app_id: true,
+        wrap_security_context: true,
+        security_context_runtime_dir: Some(dir.path().to_path_buf()),
+        ..base_args(dir.path())
+    };
+    handle_connection(downstream, upstream, &args);
+
+    let registry = Packet {
+        id: 1,
+        opcode: 1,
+        body: 2u32.to_ne_bytes().to_vec(),
+    };
+    let manager = "wp_security_context_manager_v1";
+    send_pkt(&mut setup, &registry);
+    assert_eq!(recv_pkt(&mut compositor), registry);
+    let mut global = 1u32.to_ne_bytes().to_vec();
+    proto::write_arg_string(&mut global, manager).unwrap();
+    proto::write_arg_uint(&mut global, 1).unwrap();
+    let global = Packet {
+        id: 2,
+        opcode: 0,
+        body: global,
+    };
+    send_pkt(&mut compositor, &global);
+    assert_eq!(recv_pkt(&mut setup), global);
+    let mut bind_body = 1u32.to_ne_bytes().to_vec();
+    proto::write_arg_string(&mut bind_body, manager).unwrap();
+    for value in [1u32, 3] {
+        proto::write_arg_uint(&mut bind_body, value).unwrap();
+    }
+    let bind = Packet {
+        id: 2,
+        opcode: 0,
+        body: bind_body,
+    };
+    let create = Packet {
+        id: 3,
+        opcode: 1,
+        body: 4u32.to_ne_bytes().to_vec(),
+    };
+
+    // libwayland can send later messages' FDs with the first bytes of a batch.
+    let mut batch = Vec::new();
+    for packet in [&bind, &create] {
+        write_packet(&mut batch, packet).unwrap();
+    }
+    assert_eq!(
+        setup
+            .send_fds(&batch, &[sandbox_listener.as_raw_fd(), close.as_raw_fd()])
+            .unwrap(),
+        batch.len()
+    );
+    drop(sandbox_listener);
+    drop(close);
+    assert_eq!(recv_pkt(&mut compositor), bind);
+
+    let mut first_word = [0; 4];
+    let mut fds = [-1; 2];
+    assert_eq!(
+        compositor.recv_fds(&mut first_word, &mut fds).unwrap(),
+        (4, 2)
+    );
+    let [listener_fd, close_fd] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let compositor_listener = UnixListener::from(listener_fd);
+    let compositor_addr = compositor_listener.local_addr().unwrap();
+    let compositor_path = compositor_addr.as_pathname().unwrap();
+    assert_ne!(compositor_path, sandbox_path);
+    assert!(compositor_path.starts_with(dir.path()));
+    let mut packet_reader = std::io::Read::chain(first_word.as_slice(), &mut compositor);
+    assert_eq!(read_packet(&mut packet_reader).unwrap().unwrap(), create);
+
+    for (opcode, value) in [(1, "org.flatpak"), (2, "com.slack.Slack"), (3, "123")] {
+        let mut body = Vec::new();
+        proto::write_arg_string(&mut body, value).unwrap();
+        let packet = Packet {
+            id: 4,
+            opcode,
+            body,
+        };
+        send_pkt(&mut setup, &packet);
+        assert_eq!(recv_pkt(&mut compositor), packet);
+    }
+    for opcode in [4, 0] {
+        let packet = Packet {
+            id: 4,
+            opcode,
+            body: vec![],
+        };
+        send_pkt(&mut setup, &packet);
+        assert_eq!(recv_pkt(&mut compositor), packet);
+    }
+    let sync = Packet {
+        id: 1,
+        opcode: 0,
+        body: 5u32.to_ne_bytes().to_vec(),
+    };
+    send_pkt(&mut setup, &sync);
+    assert_eq!(recv_pkt(&mut compositor), sync);
+
+    let first_client = UnixStream::connect(&sandbox_path).unwrap();
+    let mut ready = [rustix::event::PollFd::new(
+        &compositor_listener,
+        rustix::event::PollFlags::IN,
+    )];
+    let short = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
+    assert_eq!(rustix::event::poll(&mut ready, Some(&short)).unwrap(), 0);
+
+    if !accepted {
+        let mut body = 4u32.to_ne_bytes().to_vec();
+        proto::write_arg_uint(&mut body, 3).unwrap();
+        proto::write_arg_string(&mut body, "invalid sandbox metadata").unwrap();
+        let error = Packet {
+            id: 1,
+            opcode: 0,
+            body,
+        };
+        send_pkt(&mut compositor, &error);
+        assert_eq!(recv_pkt(&mut setup), error);
+        assert!(
+            !compositor_path.exists(),
+            "rejected listener retained while setup and close FDs are open"
+        );
+        return;
+    }
+
+    let done = Packet {
+        id: 5,
+        opcode: 0,
+        body: 0u32.to_ne_bytes().to_vec(),
+    };
+    send_pkt(&mut compositor, &done);
+    assert_eq!(recv_pkt(&mut setup), done);
+    drop(setup);
+    assert_eq!(read_packet(&mut compositor).unwrap(), None);
+
+    for mut client in [first_client, UnixStream::connect(&sandbox_path).unwrap()] {
+        let mut ready = [rustix::event::PollFd::new(
+            &compositor_listener,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = rustix::event::Timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        assert_eq!(rustix::event::poll(&mut ready, Some(&timeout)).unwrap(), 1);
+        let (mut compositor, _) = compositor_listener.accept().unwrap();
+        for socket in [&client, &compositor] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        build_object_chain_with_version(&mut client, &mut compositor, 7);
+        let mut body = Vec::new();
+        proto::write_arg_string(&mut body, "com.slack.Slack").unwrap();
+        send_pkt(
+            &mut client,
+            &Packet {
+                id: 5,
+                opcode: 3,
+                body,
+            },
+        );
+        let packet = recv_pkt(&mut compositor);
+        assert_eq!(
+            proto::read_arg_string(&mut packet.body.as_slice())
+                .unwrap()
+                .as_deref(),
+            Some("work.com.slack.Slack")
+        );
+    }
+
+    drop(lifetime);
+    let mut closed = [rustix::event::PollFd::new(
+        &close_fd,
+        rustix::event::PollFlags::empty(),
+    )];
+    let timeout = rustix::event::Timespec {
+        tv_sec: 2,
+        tv_nsec: 0,
+    };
+    assert_eq!(rustix::event::poll(&mut closed, Some(&timeout)).unwrap(), 1);
+    assert!(closed[0].revents().contains(rustix::event::PollFlags::HUP));
+    for _ in 0..100 {
+        if !compositor_path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("wrapped listener remained after the Flatpak close FD hung up");
+}
+
+fn assert_app_id_prefix(version: u32) {
     let dir = tempfile::tempdir().unwrap();
     let (mut client, downstream) = UnixStream::pair().unwrap();
     let (upstream, mut compositor) = UnixStream::pair().unwrap();
@@ -416,7 +713,7 @@ fn wlproxy_app_id_prefix() {
     };
     handle_connection(downstream, upstream, &args);
 
-    build_object_chain(&mut client, &mut compositor);
+    build_object_chain_with_version(&mut client, &mut compositor, version);
 
     let mut body = vec![];
     proto::write_arg_string(&mut body, "my-app").unwrap();
