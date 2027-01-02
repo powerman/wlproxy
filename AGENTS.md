@@ -67,7 +67,7 @@ Display (id=1) → get_registry (opcode=1) → Registry → bind (opcode=0) →
   for readiness notification.
 - `Object type_id` for `xdg_wm_base` is determined dynamically from `global`
   events in the server→client thread.
-- Supports xdg_wm_base protocol versions 0–6.
+- Supports xdg_wm_base protocol versions 0–7.
 - FD forwarding via Unix sockets (required by the Wayland protocol)
   is done through the `uds` crate (`UnixStreamExt::send_fds`/`recv_fds`),
   available on stable Rust.
