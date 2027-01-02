@@ -9,12 +9,15 @@ Fetches interface names from:
   - plasma-wayland-protocols
 
 Newly discovered upstream interfaces are reported on stderr.
+
+Fails if anything can't be fetched, or if upstream xdg-shell is newer than wlproxy supports.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -23,6 +26,7 @@ from urllib.request import urlopen
 
 CRATE_ROOT = Path(__file__).resolve().parent.parent
 PROTOCOLS_FILE = CRATE_ROOT / "known_protocols.txt"
+LIB_FILE = CRATE_ROOT / "src" / "lib.rs"
 
 GITLAB_BASE = "https://gitlab.freedesktop.org"
 GITLAB_API = f"{GITLAB_BASE}/api/v4/projects"
@@ -46,13 +50,15 @@ UPSTREAM_REPOS: Dict[str, Tuple[str, str, str, Optional[str]]] = {
 }
 
 
-def gitlab_raw(project: str, ref: str, path: str, base_url: str = GITLAB_BASE) -> str:
-    url = f"{base_url}/{project}/-/raw/{ref}/{path}"
+def fetch(url: str) -> str:
     try:
         return urlopen(url, timeout=15).read().decode("utf-8")
     except Exception as e:
-        print(f"  Warning: failed to fetch {url}: {e}", file=sys.stderr)
-        return ""
+        sys.exit(f"Error: failed to fetch {url}: {e}")
+
+
+def gitlab_raw(project: str, ref: str, path: str, base_url: str = GITLAB_BASE) -> str:
+    return fetch(f"{base_url}/{project}/-/raw/{ref}/{path}")
 
 
 def gitlab_list_xml(
@@ -69,12 +75,7 @@ def gitlab_list_xml(
         )
         if subdir:
             url += f"&path={subdir}"
-        try:
-            data = urlopen(url, timeout=15).read().decode("utf-8")
-        except Exception as e:
-            print(f"  Warning: failed to list tree for {project}: {e}", file=sys.stderr)
-            break
-        items = json.loads(data)
+        items = json.loads(fetch(url))
         if not items:
             break
         for item in items:
@@ -124,8 +125,6 @@ def fetch_upstream_interfaces() -> Dict[str, Set[str]]:
 
         for xml_path in sorted(xml_paths):
             raw = gitlab_raw(project, ref, xml_path, base_url)
-            if not raw:
-                continue
             interfaces = extract_interfaces(raw)
             if not interfaces:
                 continue
@@ -144,6 +143,22 @@ def parse_interfaces_from_lines(lines: List[str]) -> Set[str]:
             continue
         result.add(stripped)
     return result
+
+
+def check_supported_versions() -> None:
+    """Fail if upstream xdg-shell is newer than wlproxy supports."""
+    project, ref, base_url, _ = UPSTREAM_REPOS["wayland-protocols"]
+    xml = gitlab_raw(project, ref, "stable/xdg-shell/xdg-shell.xml", base_url)
+    wm_base = ET.fromstring(xml).find("interface[@name='xdg_wm_base']")
+    upstream = int(wm_base.get("version"))
+    match = re.search(r"const XDG_WM_BASE_MAX_VERSION: u32 = (\d+);", LIB_FILE.read_text())
+    supported = int(match[1])
+    if upstream > supported:
+        sys.exit(
+            f"Error: xdg_wm_base version {upstream} is released, "
+            f"but wlproxy supports only up to {supported} "
+            f"(XDG_WM_BASE_MAX_VERSION in {LIB_FILE})"
+        )
 
 
 def main() -> None:
@@ -196,6 +211,8 @@ def main() -> None:
         print(f"Newly discovered: {len(brand_new)}", file=sys.stderr)
         for name in sorted(brand_new)[:20]:
             print(f"  + {name}", file=sys.stderr)
+
+    check_supported_versions()
 
 
 if __name__ == "__main__":

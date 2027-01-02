@@ -1,0 +1,23 @@
+name: Upstream protocols
+
+# Fails when upstream Wayland protocols get something which wlproxy may need to handle:
+# a newer version of xdg-shell to support or a new interface to list (and maybe to block).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1' # Weekly, on Monday.
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: python3 vibecode/scripts/update_known_protocols.py
+
+      - run: git diff --exit-code
