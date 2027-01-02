@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2027-01-02
+
+### 🐛 Fixed
+
+- **(wayland)** Lower newer `xdg_wm_base` version and filter every registry by @powerman in [63a3e4c]
+
+### 📚 Documentation
+
+- Block security context in the interfaces example by @powerman in [f7e64a5]
+
+[0.2.5]: https://github.com/powerman/wlproxy/compare/v0.2.4..v0.2.5
+[f7e64a5]: https://github.com/powerman/wlproxy/commit/f7e64a579a234f5a9705bc09025902e228619cd1
+[63a3e4c]: https://github.com/powerman/wlproxy/commit/63a3e4c186aea69303177859d72a2e47cec45692
+
 ## [0.2.4] - 2027-01-02
 
 ### 🐛 Fixed
