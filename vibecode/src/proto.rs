@@ -79,8 +79,11 @@ pub fn read_arg_string(serial: &mut impl std::io::Read) -> Result<Option<String>
     }
     let mut body =
         read(serial, null_term_len.next_multiple_of(4) as usize).map_err(|_| "string body")?;
-    body.truncate(null_term_len as usize - 1);
-    Ok(Some(String::from_utf8(body).map_err(|_| "bad utf-8")?))
+    body.truncate(null_term_len as usize);
+    // libwayland before 1.24 stops at the first NUL, so a string with more data after it
+    // would mean one thing to us and another to the compositor.
+    let text = std::ffi::CStr::from_bytes_with_nul(&body).map_err(|_| "bad nul terminator")?;
+    Ok(Some(text.to_str().map_err(|_| "bad utf-8")?.to_owned()))
 }
 
 pub fn write_arg_string(serial: &mut impl std::io::Write, data: &str) -> Result<(), &'static str> {
@@ -396,6 +399,18 @@ mod tests {
         let buf = [20u8, 0, 0, 0, 0, 0, 0, 0];
         let mut c = Cursor::new(&buf[..]);
         assert_eq!(read_arg_string(&mut c), Err("string body"));
+    }
+
+    #[test]
+    fn string_rejects_embedded_or_missing_nul() {
+        for payload in [b"a\0b\0", b"abcd"] {
+            let mut buf = 4u32.to_ne_bytes().to_vec();
+            buf.extend_from_slice(payload);
+            assert_eq!(
+                read_arg_string(&mut buf.as_slice()),
+                Err("bad nul terminator")
+            );
+        }
     }
 
     #[test]
