@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2027-01-02
+
+### 🐛 Fixed
+
+- **(wayland)** Reject strings with embedded NUL by @powerman in [0fc158d]
+- **(wayland)** Accept xdg-shell v7 clients by @jkoelker in [#38]
+
+### 📦️ Dependencies
+
+- **(deps)** Cargo update by @powerman in [cc09a7b]
+
+[0.2.4]: https://github.com/powerman/wlproxy/compare/v0.2.3..v0.2.4
+[0fc158d]: https://github.com/powerman/wlproxy/commit/0fc158dc0789f2ccaa2bdccd8c8a112609828a7e
+[#38]: https://github.com/powerman/wlproxy/pull/38
+[cc09a7b]: https://github.com/powerman/wlproxy/commit/cc09a7b3a912fc110fe6448c3bdbc5699393e93e
+
 ## [0.2.3] - 2026-11-22
 
 ### 🔔 Changed
