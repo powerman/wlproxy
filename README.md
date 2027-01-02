@@ -109,7 +109,8 @@ wlproxy /run/user/1000/wayland-filtered \
     --block xx_input_method_manager_v2 \
     --block xx_hotkey_manager_v1 \
     --block ext_foreign_toplevel_list_v1 \
-    --block zwlr_foreign_toplevel_manager_v1
+    --block zwlr_foreign_toplevel_manager_v1 \
+    --block wp_security_context_manager_v1
 ```
 
 This blocks the following capabilities:
@@ -122,6 +123,13 @@ This blocks the following capabilities:
 | `zwp_input_method_manager_v2` / `xx_input_method_manager_v2`                                       | Reading typed text                        |
 | `xx_hotkey_manager_v1`                                                                             | Global shortcut hijacking, focus stealing |
 | `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`                                | Listing other windows and their titles    |
+| `wp_security_context_manager_v1`                                                                   | Creating sockets which bypass `wlproxy`   |
+
+Without `wp_security_context_manager_v1` Flatpak gives the sandbox an ordinary socket,
+which is the `wlproxy` one if `WAYLAND_DISPLAY` points to it,
+so `wlproxy` options apply to windows of the application.
+But the compositor no longer knows that it is sandboxed,
+so only `--block` restricts its access.
 
 The `--quiet` flag suppresses warnings about unknown interface names
 (useful when listing interfaces that require specific compositor support).
