@@ -14,7 +14,7 @@ use {
         io::Cursor,
         os::unix::net::{UnixListener, UnixStream},
         path::PathBuf,
-        sync::{Arc, Mutex, OnceLock},
+        sync::{Arc, Mutex, Once, OnceLock},
         thread::spawn,
     },
 };
@@ -22,6 +22,9 @@ use {
 use crate::proto::read_arg_string;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uds::UnixStreamExt;
+
+// The newest version of xdg-shell whose requests we know how to track.
+const XDG_WM_BASE_MAX_VERSION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjType {
@@ -149,6 +152,21 @@ fn setup_listener(args: &Args) -> Result<ListenerContext, String> {
         lock_path,
         downstream: args.downstream.clone(),
     })
+}
+
+// Clients never bind a version newer than the advertised one,
+// so lowering it keeps them working when the compositor is newer than we are.
+fn lower_xdg_wm_base_version(global_body: &mut [u8], offered: u32) {
+    static WARNING: Once = Once::new();
+    WARNING.call_once(|| {
+        eprintln!(
+            "Warning: compositor offers xdg_wm_base version {offered}, \
+             wlproxy supports up to {XDG_WM_BASE_MAX_VERSION}, so clients get the latter \
+             (check for a newer wlproxy)"
+        );
+    });
+    // The version is the last argument of wl_registry.global.
+    *global_body.last_chunk_mut().unwrap() = XDG_WM_BASE_MAX_VERSION.to_ne_bytes();
 }
 
 fn drop_fds(fds: &mut Vec<RawFd>) {
@@ -281,7 +299,7 @@ fn handle_client_to_server(
                             }
                         }
                         ObjType::XdgWmBase { ver } => match ver {
-                            0..=7 => {
+                            0..=XDG_WM_BASE_MAX_VERSION => {
                                 if packet.opcode == 2 {
                                     let obj_id =
                                         proto::read_arg_uint(&mut Cursor::new(&packet.body))
@@ -299,7 +317,7 @@ fn handle_client_to_server(
                             }
                         },
                         ObjType::XdgSurface { ver } => match ver {
-                            0..=7 => {
+                            0..=XDG_WM_BASE_MAX_VERSION => {
                                 if packet.opcode == 1 {
                                     let obj_id =
                                         proto::read_arg_uint(&mut Cursor::new(&packet.body))
@@ -317,7 +335,7 @@ fn handle_client_to_server(
                             }
                         },
                         ObjType::XdgToplevel { ver } => match ver {
-                            0..=7 => {
+                            0..=XDG_WM_BASE_MAX_VERSION => {
                                 match packet.opcode {
                                     2 => {
                                         if let Some(title) = &args.title {
@@ -409,8 +427,7 @@ fn handle_server_to_client(
     args: &Args,
 ) -> Result<(), String> {
     let mut ancillary_accum = vec![];
-    let mut cache_reg_id = None;
-    while let Some(packet) = proto::read_packet(&mut AncillaryReader {
+    while let Some(mut packet) = proto::read_packet(&mut AncillaryReader {
         reader: upstream,
         fds: &mut ancillary_accum,
     })
@@ -429,42 +446,32 @@ fn handle_server_to_client(
             let obj_id =
                 proto::read_arg_uint(&mut cursor).context("Error reading display delete obj id")?;
             objects.lock().unwrap().remove(&obj_id);
-            if cache_reg_id == Some(obj_id) {
-                cache_reg_id = None;
-            }
         }
-        if let Some(reg_id) = match &cache_reg_id {
-            Some(r) => Some(*r),
-            None => {
-                if let Some(ObjType::Registry) = objects.lock().unwrap().get(&packet.id) {
-                    cache_reg_id = Some(packet.id);
-                    Some(packet.id)
-                } else {
-                    None
+        let is_registry = objects.lock().unwrap().get(&packet.id) == Some(&ObjType::Registry);
+        if is_registry && packet.opcode == 0 {
+            let mut cursor = Cursor::new(&packet.body);
+            let type_id = proto::read_arg_uint(&mut cursor)
+                .context("Error reading global message type id")?;
+            let type_str = proto::read_arg_string(&mut cursor)
+                .context("Error reading global message type string")?;
+            let version = proto::read_arg_uint(&mut cursor)
+                .context("Error reading global message version")?;
+            if type_str.as_deref() == Some("xdg_wm_base") {
+                *xdgwmbase_type_id.lock().unwrap() = Some((type_id, version));
+            }
+
+            if let Some(ref name) = type_str {
+                if !args.block.is_empty() && args.block.iter().any(|b| b == name) {
+                    if args.debug {
+                        eprintln!("Blocked global: {}", name);
+                    }
+                    drop_fds(&mut ancillary_accum);
+                    continue;
                 }
             }
-        } {
-            if reg_id == packet.id && packet.opcode == 0 {
-                let mut cursor = Cursor::new(&packet.body);
-                let type_id = proto::read_arg_uint(&mut cursor)
-                    .context("Error reading global message type id")?;
-                let type_str = proto::read_arg_string(&mut cursor)
-                    .context("Error reading global message type string")?;
-                let version = proto::read_arg_uint(&mut cursor)
-                    .context("Error reading global message version")?;
-                if type_str.as_deref() == Some("xdg_wm_base") {
-                    *xdgwmbase_type_id.lock().unwrap() = Some((type_id, version));
-                }
 
-                if let Some(ref name) = type_str {
-                    if !args.block.is_empty() && args.block.iter().any(|b| b == name) {
-                        if args.debug {
-                            eprintln!("Blocked global: {}", name);
-                        }
-                        drop_fds(&mut ancillary_accum);
-                        continue;
-                    }
-                }
+            if type_str.as_deref() == Some("xdg_wm_base") && version > XDG_WM_BASE_MAX_VERSION {
+                lower_xdg_wm_base_version(&mut packet.body, version);
             }
         }
 
@@ -1220,6 +1227,61 @@ mod tests {
         let _type_id = proto::read_arg_uint(&mut cursor).unwrap();
         let name = proto::read_arg_string(&mut cursor).unwrap();
         assert_eq!(name, Some("wl_compositor".to_string()));
+    }
+
+    fn global_packet(registry_id: u32, interface: &str, version: u32) -> proto::Packet {
+        let mut body = vec![];
+        proto::write_arg_uint(&mut body, 0).unwrap();
+        proto::write_arg_string(&mut body, interface).unwrap();
+        proto::write_arg_uint(&mut body, version).unwrap();
+        proto::Packet {
+            id: registry_id,
+            opcode: 0,
+            body,
+        }
+    }
+
+    // Clients like libdecor create registries of their own,
+    // so every one of them has to be handled.
+    #[test]
+    fn s2c_rewrites_globals_of_every_registry() {
+        let (compositor, upstream) = pair_timeout();
+        let (downstream, mut client) = pair();
+
+        let objects = Arc::new(Mutex::new(HashMap::from([
+            (2u32, ObjType::Registry),
+            (3u32, ObjType::Registry),
+        ])));
+        let xdgwmbase_type_id = Arc::new(Mutex::new(None));
+        let args = Args {
+            block: vec!["wl_output".to_string()],
+            ..base_args()
+        };
+        let newer = XDG_WM_BASE_MAX_VERSION + 1;
+
+        for registry_id in [2, 3] {
+            send_pkt(&compositor, &global_packet(registry_id, "wl_output", 1));
+            send_pkt(&compositor, &global_packet(registry_id, "wl_seat", newer));
+            send_pkt(
+                &compositor,
+                &global_packet(registry_id, "xdg_wm_base", newer),
+            );
+        }
+        compositor.shutdown(Shutdown::Write).unwrap();
+
+        handle_server_to_client(&upstream, &downstream, &objects, &xdgwmbase_type_id, &args)
+            .unwrap();
+
+        for registry_id in [2, 3] {
+            assert_eq!(
+                recv_pkt(&mut client),
+                global_packet(registry_id, "wl_seat", newer)
+            );
+            assert_eq!(
+                recv_pkt(&mut client),
+                global_packet(registry_id, "xdg_wm_base", XDG_WM_BASE_MAX_VERSION)
+            );
+        }
     }
 
     #[test]
